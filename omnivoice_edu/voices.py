@@ -10,6 +10,7 @@ from typing import Optional
 
 from .config import settings
 from .errors import InvalidRequest
+from .listening import whisper
 from .model import get_model
 
 logger = logging.getLogger(__name__)
@@ -77,9 +78,19 @@ def get_voice_clone_prompt(ref_audio_path: str, ref_text: Optional[str]):
             logger.warning("Ignoring unreadable voice cache %s", cache_file.name)
     if prompt is None:
         logger.info("Encoding reference voice %s", Path(ref_audio_path).name)
-        prompt = get_model().create_voice_clone_prompt(
-            ref_audio=ref_audio_path, ref_text=ref_text
-        )
+        model = get_model()
+        lend = ref_text is None and whisper.available()
+        if (
+            lend
+        ):  # OmniVoice would load a Whisper of its own for this; it is the same model, so lend it ours
+            model._asr_pipe = whisper.pipeline_for_reference_voices()
+        try:
+            prompt = model.create_voice_clone_prompt(
+                ref_audio=ref_audio_path, ref_text=ref_text
+            )
+        finally:
+            if lend:
+                model._asr_pipe = None
         prompt.save(str(cache_file))
 
     _PROMPT_CACHE[key] = prompt
