@@ -199,6 +199,17 @@ def test_a_layer_that_differs_keeps_its_own_copy():
     assert ours.encoder.blocks[0].mlp[0].weight.dtype == torch.float32
 
 
+def test_weights_are_held_in_half_precision_only_when_nothing_is_lost():
+    ours, _ = _pair()
+    ours.encoder.blocks[0].mlp[0].weight.data[0, 0] = 1.0000001  # has no half-precision twin
+    before = {n: p.data.clone() for n, p in ours.named_parameters()}
+    whisper._halve(ours)
+    assert ours.encoder.blocks[0].mlp[0].weight.dtype == torch.float32
+    assert ours.encoder.blocks[1].mlp[0].weight.dtype == torch.float16
+    assert ours.encoder.ln_post.weight.dtype == torch.float32  # norms compute in full precision
+    assert all(torch.equal(p.data.float(), before[n]) for n, p in ours.named_parameters())
+
+
 def test_idle_models_leave_the_gpu():
     import dataclasses
 
