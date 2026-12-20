@@ -4,6 +4,9 @@ Endpoints:
     GET  /health     – readiness and runtime versions (never needs a key)
     POST /tts        – multipart form in, WAV file out
     POST /tts/json   – JSON in, base64 WAV out
+    POST /listen/... – the machine's one Whisper and one phoneme model (listening/)
+
+Everything that uses the GPU goes through one first-come, first-served queue (turns.py).
 
 Three generation modes are supported:
     Voice cloning  – reference audio (+ optional ref_text)
@@ -13,6 +16,7 @@ Three generation modes are supported:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import logging
@@ -24,15 +28,16 @@ from typing import Optional
 
 import torch
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import __version__, model
 from .config import MODEL_ID, SAMPLE_RATE, settings
 from .errors import TTSError
+from .listening import routes as listening
 from .schemas import TTSJSONResponse, TTSRequest
 from .synthesis import SynthesisRequest, synthesize
+from .turns import turns
 from .voices import cached_voice_count, resolve_voice_path
 
 logging.basicConfig(
@@ -45,7 +50,9 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     model.load_model()
+    idle = asyncio.create_task(listening.unload_when_idle())
     yield
+    idle.cancel()
     model.unload_model()
 
 
@@ -82,10 +89,15 @@ def require_api_key(
         )
 
 
-async def _run_synthesis(req: SynthesisRequest) -> tuple[bytes, float]:
-    """Run the blocking pipeline in a worker thread, mapping failures to HTTP."""
+app.include_router(listening.router, dependencies=[Depends(require_api_key)])
+
+
+async def _run_synthesis(
+    request: Request, req: SynthesisRequest
+) -> tuple[bytes, float]:
+    """Run the blocking pipeline when its turn comes, mapping failures to HTTP."""
     try:
-        return await run_in_threadpool(synthesize, req)
+        return await turns.run("speech", request, synthesize, req)
     except (HTTPException, TTSError):
         raise
     except Exception as exc:
@@ -104,12 +116,15 @@ async def health():
         "gpu": torch.cuda.is_available(),
         "device_name": v["gpu"],
         "cached_voices": cached_voice_count(),
+        "queue": turns.state(),
+        "listening": listening.state(),
         "versions": v,
     }
 
 
 @app.post("/tts", dependencies=[Depends(require_api_key)])
 async def tts_file(
+    request: Request,
     text: str = Form(..., description="Text to synthesize"),
     ref_audio: Optional[UploadFile] = File(
         None, description="Reference audio for voice cloning"
@@ -154,6 +169,7 @@ async def tts_file(
             upload_path = f.name
 
         wav_bytes, _ = await _run_synthesis(
+            request,
             SynthesisRequest(
                 text=text,
                 ref_audio_path=upload_path,
@@ -168,7 +184,7 @@ async def tts_file(
                 skip_chunking=skip_chunking,
                 chunk_threshold=chunk_threshold,
                 chunk_gap_ms=chunk_gap_ms,
-            )
+            ),
         )
         return Response(
             content=wav_bytes,
@@ -185,7 +201,7 @@ async def tts_file(
     response_model=TTSJSONResponse,
     dependencies=[Depends(require_api_key)],
 )
-async def tts_json(body: TTSRequest):
+async def tts_json(request: Request, body: TTSRequest):
     """Generate TTS audio and return it as base64-encoded JSON.
 
     This is the most convenient endpoint for programmatic consumption.
@@ -194,10 +210,11 @@ async def tts_json(body: TTSRequest):
         resolve_voice_path(body.ref_audio_path) if body.ref_audio_path else None
     )
     wav_bytes, duration = await _run_synthesis(
+        request,
         SynthesisRequest(
             **body.model_dump(exclude={"ref_audio_path"}),
             ref_audio_path=ref_audio_path,
-        )
+        ),
     )
     return TTSJSONResponse(
         audio_base64=base64.b64encode(wav_bytes).decode("ascii"),
