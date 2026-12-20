@@ -13,7 +13,8 @@ OmniVoice produces excellent speech, but a raw model call is not yet a service. 
 - **One consistent voice.** In voice-design and auto-voice modes the first chunk becomes the voice reference for the rest, so the speaker doesn't change partway through.
 - **No clipped first words.** OmniVoice's default silence trimming can cut the soft onset of the first word. The server disables it and trims only true dead air (see [Implementation notes](#implementation-notes)).
 - **Fast repeat requests.** Each reference voice is encoded, and transcribed by Whisper if needed, once. After that it's reused from memory and from disk, including across restarts.
-- **Service basics.** Requests are serialized on the GPU in a worker thread, so `/health` stays responsive. The server also offers optional Bearer-token auth, a sandboxed voices directory, and version reporting.
+- **It listens too.** With the `listening` extra the same server gives word times, text (Whisper) and phoneme scores (wav2vec2) for any recording, so programs on one machine share one copy of each model instead of loading their own.
+- **Service basics.** All GPU work waits in one first-come-first-served queue and runs in a worker thread, so `/health` stays responsive. The server also offers optional Bearer-token auth, a sandboxed voices directory, and version reporting.
 
 Measured on an RTX PRO 4500 (Blackwell) with `num_step=32`: 43 seconds of cloned speech is generated in about 3 seconds.
 
@@ -21,7 +22,7 @@ Measured on an RTX PRO 4500 (Blackwell) with `num_step=32`: 43 seconds of cloned
 
 - Python 3.10+ (tested on 3.12)
 - An NVIDIA GPU with CUDA. Tested with CUDA 12.8 on an RTX PRO 4500 Blackwell (32 GB).
-- About 4 GB of VRAM for OmniVoice, plus about 1.6 GB for Whisper if you clone voices without providing `ref_text`
+- About 2 GB of VRAM for OmniVoice at rest. With the listening models in use, 4 to 9 GB; they leave the GPU when idle
 
 ## Installation
 
@@ -37,6 +38,9 @@ pip install torch==2.8.0+cu128 torchaudio==2.8.0+cu128 \
 
 # 2. OmniVoice Edu and its dependencies (plus the test client extras)
 pip install -e ".[test]"
+
+# 3. Optional: the /listen endpoints (needs ffmpeg on the PATH)
+pip install -e ".[listening]"
 ```
 
 Model weights download from Hugging Face on first start.
@@ -54,7 +58,7 @@ omnivoice-edu            # or: python -m omnivoice_edu
 The server listens on `http://0.0.0.0:8444`. It logs the versions it runs with at startup:
 
 ```
-INFO  Versions: omnivoice-edu 0.1.0 | omnivoice 0.2.1 | torch 2.8.0+cu128 (CUDA 12.8) | transformers 5.12.0 | fastapi 0.136.3 | python 3.12.3
+INFO  Versions: omnivoice-edu 0.2.0 | omnivoice 0.2.1 | torch 2.8.0+cu128 (CUDA 12.8) | transformers 5.12.0 | fastapi 0.136.3 | python 3.12.3
 INFO  GPU: NVIDIA RTX PRO 4500 Blackwell
 ```
 
@@ -82,6 +86,12 @@ curl -s http://localhost:8444/tts/json \
 | `OMNIVOICE_API_KEY` | unset | If set, `/tts` and `/tts/json` require `Authorization: Bearer <key>` |
 | `OMNIVOICE_ASR_DEVICE` | model's device | Device for Whisper, e.g. `cpu` to save about 1.6 GB of VRAM |
 | `OMNIVOICE_MAX_BATCH` | `8` | Maximum number of chunks synthesized together in one batch |
+| `OMNIVOICE_WHISPER_MODEL` | `large-v3-turbo` | The Whisper model of `/listen` (openai-whisper's name) |
+| `OMNIVOICE_WHISPER_HF_ID` | `openai/whisper-large-v3-turbo` | The same model on Hugging Face; change the two together |
+| `OMNIVOICE_PHONEME_MODEL` | `facebook/wav2vec2-lv-60-espeak-cv-ft` | The phoneme model, a `Wav2Vec2ForCTC` checkpoint |
+| `OMNIVOICE_LISTEN_IDLE` | `900` | Seconds without a request after which the listening models leave the GPU. `0` keeps them |
+| `OMNIVOICE_GPU_WAIT` | `1800` | Seconds a request waits for room when another program fills the GPU |
+| `OMNIVOICE_MAX_UPLOAD_MB` | `200` | Largest recording `/listen` takes |
 
 ## API
 
@@ -97,8 +107,10 @@ Reports readiness and the runtime versions. It never requires an API key.
   "gpu": true,
   "device_name": "NVIDIA RTX PRO 4500 Blackwell",
   "cached_voices": 2,
+  "queue": { "waiting": 0, "running": null, "done": 369, "longest_wait_s": 18.1 },
+  "listening": { "available": true, "whisper": "large-v3-turbo", "whisper_loaded": "large-v3-turbo", "phonemes_loaded": true, "gpu_gb": 5.6 },
   "versions": {
-    "omnivoice_edu": "0.1.0",
+    "omnivoice_edu": "0.2.0",
     "omnivoice": "0.2.1",
     "torch": "2.8.0+cu128",
     "cuda": "12.8",
@@ -144,6 +156,31 @@ Accepts the same fields as multipart form data and returns the WAV file directly
 curl -s http://localhost:8444/tts -F text="Hello from a cloned voice." \
   -F ref_audio=@my_voice.wav -o out.wav
 ```
+
+### Listening
+
+Each takes the recording as a multipart upload named `audio` (any format ffmpeg reads).
+
+| Endpoint | Form fields | Returns |
+|---|---|---|
+| `POST /listen/words` | `model`, `options` (stable-ts transcribe options as JSON) | `{"text", "language", "segments"}` with the start and end of every word |
+| `POST /listen/text` | `language`, `word_times` | `{"text"}`, and `chunks` with `word_times=true` |
+| `POST /listen/sounds` | | a NumPy `.npy` file of log-probabilities, 20 ms frames × phonemes; the number of 16 kHz samples is in a header |
+| `GET /listen/sounds/vocabulary` | | the phoneme of each column |
+
+The answers are exactly those of the models loaded in your own process (`stable_whisper`, the transformers pipeline, `Wav2Vec2ForCTC`); the decision of what counts as a bad take stays with the caller.
+
+### The Python client
+
+`omnivoice_edu/client.py` is one file that needs only `requests`, so a project with its own environment can load it by path:
+
+```python
+client.words("take.wav")            # {"text", "language", "segments"}
+client.text("take.wav", "en")       # {"text"}
+client.sounds("take.wav")           # (array, samples)
+```
+
+It starts the server when it is down (in a capped `systemd` scope, on 127.0.0.1), waits in the queue for up to an hour, and asks again if the server is restarted. While your process lives it holds a lease; the last one out stops the server. It raises `Unavailable` when there is no server and `ListeningFailed` with the model's own message when a recording can't be read: never treat either as "the check passed". Settings: `EDU_OMNIVOICE_PORT` (8446), `EDU_VOICE_LEASES`, `OMNIVOICE_API_KEY`.
 
 ### Generation modes
 
@@ -199,6 +236,10 @@ For short texts, or when the caller controls segmentation, set `skip_chunking: t
 
 **Voice consistency across chunks.** Each OmniVoice `generate()` call without a reference samples a new voice, so chunks generated independently can sound like different speakers. Using the first chunk as the reference for the rest keeps one speaker. This is the same approach OmniVoice uses in its own long-form generation. In our measurements, speaker similarity between the start and end of a 43-second clip rose from 0.61 to 0.99.
 
+**One queue.** Speech, word times, text and phonemes take turns in the order they arrived (`turns.py`). A waiting request holds no thread, a caller that has gone away is skipped, and a full GPU is waited for. Nothing falls back to a smaller model: a busy machine makes you wait, it never changes the answer. Set long client timeouts (the bundled client uses an hour).
+
+**One Whisper for two programs.** stable-ts and the transformers pipeline give slightly different texts and times, and callers depend on each. Their checkpoints hold the same numbers, so the server loads both programs and points their layers at one set of weights, after checking that each tensor is equal bit for bit. Asking for another Whisper model swaps it in; only one is loaded at a time.
+
 ## Architecture
 
 The engine is independent of the web layer: `synthesis.py` raises plain exceptions (`errors.py`), and `api.py` turns them into HTTP responses.
@@ -209,7 +250,13 @@ omnivoice_edu/
 ├── synthesis.py     the pipeline: preprocess → chunk → batched generate → WAV
 ├── voices.py        voices-directory sandbox and the voice-prompt cache
 ├── audio.py         chunk joining, leading-silence trim, volume, WAV encoding
-├── model.py         model loading, GPU lock, version reporting
+├── model.py         model loading, version reporting
+├── turns.py         the one queue for the GPU
+├── client.py        the client every program uses (one file, needs only requests)
+├── listening/
+│   ├── whisper.py        word times and text, one set of weights
+│   ├── sounds.py         phoneme scores
+│   └── routes.py         the /listen endpoints, unloading when idle
 ├── schemas.py       request / response models
 ├── config.py        settings from environment variables
 ├── errors.py        engine errors with their HTTP status codes
@@ -230,6 +277,9 @@ Unit tests run in seconds and need no GPU or server:
 python -m tests.test_chunker        # sentence-aware chunking
 python -m tests.test_preprocessor   # text normalization, incl. every README example
 python -m tests.test_units          # voices sandbox, audio processing, duration split
+python -m tests.test_turns          # the queue: order, waiting for the GPU, callers that left
+python -m tests.test_listening      # shared weights, options, uploads, unloading (tiny models, CPU)
+python -m tests.test_client         # starting, leases, retries
 ```
 
 The API tests expect a running server. Point them elsewhere with `TTS_API_URL`, and choose reference voices with `TTS_TEST_VOICE_EN`, `TTS_TEST_VOICE_HI` and `TTS_TEST_VOICE_FILE`.
