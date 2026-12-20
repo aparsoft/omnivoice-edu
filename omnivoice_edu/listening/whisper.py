@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -192,19 +193,30 @@ def pipeline_for_reference_voices():
     return _load(settings.whisper_model).pipe
 
 
+def _plain(x: Any) -> Any:
+    """``x`` as JSON can say it: NumPy numbers as numbers, NaN and infinity (silence has both) as None."""
+    if isinstance(x, dict):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    if hasattr(x, "item"):
+        x = x.item()
+    return None if isinstance(x, float) and not math.isfinite(x) else x
+
+
 def words(path: str, model: Optional[str], options: dict) -> dict:
     """stable-ts' result for a recording: ``{"text", "language", "segments": [{"words": [{"word", "start", ...}]}]}``."""
     unknown = sorted(set(options) - WORD_OPTIONS)
     if unknown:
         raise InvalidRequest(f"Unknown transcription options: {', '.join(unknown)}")
     result = _load(model or settings.whisper_model).words.transcribe(path, **options)
-    if isinstance(result, dict):
-        return {k: result.get(k) for k in ("text", "language", "segments")}
-    return {
-        "text": result.text,
-        "language": result.language,
-        "segments": result.segments_to_dicts(),
-    }
+    if not isinstance(result, dict):
+        result = {
+            "text": result.text,
+            "language": result.language,
+            "segments": result.segments_to_dicts(),
+        }
+    return _plain({k: result.get(k) for k in ("text", "language", "segments")})
 
 
 def text(path: str, language: Optional[str], word_times: bool) -> dict:
