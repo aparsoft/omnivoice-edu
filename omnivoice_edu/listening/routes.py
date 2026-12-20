@@ -129,16 +129,20 @@ def _unload_all() -> None:
     sounds.unload()
 
 
-async def unload_when_idle() -> None:
-    """Give the GPU memory back after ``settings.listen_idle`` seconds without a request."""
-    if not settings.listen_idle:
-        return
+async def unload_when_idle(every: float = 20.0) -> None:
+    """Give GPU memory back when nobody asks: the spare memory between jobs after ``every`` seconds, the listening
+    models after ``settings.listen_idle`` seconds."""
+    tidied = turns.last_used
     while True:
-        await asyncio.sleep(min(60.0, settings.listen_idle))
-        idle = time.monotonic() - turns.last_used
-        if turns.running or turns.waiting or idle < settings.listen_idle:
+        await asyncio.sleep(every)
+        last = turns.last_used
+        idle = time.monotonic() - last
+        if turns.running or turns.waiting or idle < every:
             continue
-        if whisper.is_loaded() or sounds.is_loaded():
-            last = turns.last_used
+        if settings.listen_idle and idle >= settings.listen_idle and (whisper.is_loaded() or sounds.is_loaded()):
             await turns.run("unload", None, _unload_all)
-            turns.last_used = last
+        elif last != tidied and torch.cuda.is_available():
+            await turns.run("tidy", None, torch.cuda.empty_cache)
+        else:
+            continue
+        turns.last_used = tidied = last
