@@ -164,6 +164,7 @@ def _pair():
         eos_token_id=2, decoder_start_token_id=3,
     )  # fmt: skip
     theirs = WhisperForConditionalGeneration(cfg).half()
+    ours.decoder.positional_embedding.data.zero_()  # torch.empty: whatever was in memory, NaN too
     t = dict(theirs.named_parameters())
     for name, layer in ours.named_modules():
         if isinstance(layer, (oa.model.Linear, oa.model.Conv1d)):
@@ -210,17 +211,22 @@ def test_weights_are_held_in_half_precision_only_when_nothing_is_lost():
     assert all(torch.equal(p.data.float(), before[n]) for n, p in ours.named_parameters())
 
 
+def test_a_silent_recording_s_odd_numbers_become_plain_json():
+    out = whisper._plain({"a": [float("nan"), np.float32(0.5), (1, float("inf"))], "b": "x", "c": None})
+    assert out == {"a": [None, 0.5, [1, None]], "b": "x", "c": None}
+
+
 def test_idle_models_leave_the_gpu():
     import dataclasses
 
     gone = []
 
     async def go():
-        task = asyncio.create_task(routes.unload_when_idle())
+        task = asyncio.create_task(routes.unload_when_idle(every=0.02))
         await asyncio.sleep(0.2)
         task.cancel()
 
-    fast = dataclasses.replace(routes.settings, listen_idle=0.02)
+    fast = dataclasses.replace(routes.settings, listen_idle=0.03)
     from omnivoice_edu.turns import Turns
 
     with (
