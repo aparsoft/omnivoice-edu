@@ -112,6 +112,22 @@ def _share(ours: torch.nn.Module, theirs: torch.nn.Module) -> int:
     return n
 
 
+def _halve(model: torch.nn.Module) -> None:
+    """Hold each linear and convolution weight as the checkpoint does, in half precision, when that loses nothing.
+
+    openai-whisper widens them on loading and narrows them again at every step, so the numbers it computes with stay
+    the same and large-v3 takes 3 GB of the GPU instead of 6.
+    """
+    import whisper
+
+    for layer in model.modules():
+        if isinstance(layer, (whisper.model.Linear, whisper.model.Conv1d)):
+            for p in layer.parameters():
+                half = p.data.half()
+                if torch.equal(half.to(p.dtype), p.data):
+                    p.data = half
+
+
 def _pipeline():
     from transformers import pipeline
 
@@ -145,12 +161,16 @@ def _load(name: str) -> _Loaded:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     logger.info("Loading Whisper %s …", name)
     device = settings.asr_device or settings.device
-    ours = stable_whisper.load_model(name, device="cpu")
+    with torch.device(device):  # built where it will live: large-v3 would need 10 GB of normal memory on its way
+        ours = stable_whisper.load_model(name, device=device, cpu_preload=False)
     pipe, shared = None, 0
     if name == settings.whisper_model:
         pipe = _pipeline()
         shared = _share(ours, pipe.model)
-    ours.to(device)
+    _halve(ours)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     _loaded = _Loaded(name, ours, pipe, shared)
     logger.info("Whisper %s loaded on %s (%d layers shared)", name, device, shared)
     return _loaded
