@@ -238,6 +238,8 @@ For short texts, or when the caller controls segmentation, set `skip_chunking: t
 
 **One queue.** Speech, word times, text and phonemes take turns in the order they arrived (`turns.py`). A waiting request holds no thread, a caller that has gone away is skipped, and a full GPU is waited for. Nothing falls back to a smaller model: a busy machine makes you wait, it never changes the answer. Set long client timeouts (the bundled client uses an hour).
 
+**A lost GPU repairs itself.** After an error such as "CUDA error: unknown error", CUDA fails on every later call of that process; nothing but a new process helps. So the server is two processes. `front.py` takes the requests and never touches the GPU. Behind it runs the GPU process (`api.py`). When a call fails, the GPU process does one tiny sum on the GPU: if that fails too, it leaves, a new one starts, and every request that was running or waiting is asked again in its order. Callers only wait longer. A request that breaks the GPU three times is refused, and after five restarts in ten minutes the server ends. `/health` shows `restarts` and `last_restart`; during a restart its `status` is `restarting`.
+
 **One Whisper for two programs.** stable-ts and the transformers pipeline give slightly different texts and times, and callers depend on each. Their checkpoints hold the same numbers, so the server loads both programs and points their layers at one set of weights, after checking that each tensor is equal bit for bit. Asking for another Whisper model swaps it in; only one is loaded at a time.
 
 ## Architecture
@@ -246,7 +248,8 @@ The engine is independent of the web layer: `synthesis.py` raises plain exceptio
 
 ```
 omnivoice_edu/
-├── api.py           FastAPI app: routes, Bearer auth, error mapping
+├── front.py         takes every request, replaces the GPU process when its GPU is lost
+├── api.py           the GPU process, a FastAPI app: routes, Bearer auth, error mapping
 ├── synthesis.py     the pipeline: preprocess → chunk → batched generate → WAV
 ├── voices.py        voices-directory sandbox and the voice-prompt cache
 ├── audio.py         chunk joining, leading-silence trim, volume, WAV encoding
@@ -280,6 +283,7 @@ python -m tests.test_units          # voices sandbox, audio processing, duration
 python -m tests.test_turns          # the queue: order, waiting for the GPU, callers that left
 python -m tests.test_listening      # shared weights, options, uploads, unloading (tiny models, CPU)
 python -m tests.test_client         # starting, leases, retries
+python -m tests.test_front          # a lost GPU process is replaced, no request is lost (--gpu: with a real CUDA error)
 ```
 
 The API tests expect a running server. Point them elsewhere with `TTS_API_URL`, and choose reference voices with `TTS_TEST_VOICE_EN`, `TTS_TEST_VOICE_HI` and `TTS_TEST_VOICE_FILE`.
