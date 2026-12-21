@@ -35,6 +35,12 @@ class GpuBusy(TTSError):
     status_code = 503
 
 
+class GpuLost(TTSError):
+    """CUDA fails on every call of this process now; only a new process can use the GPU (HTTP 503, see front.py)."""
+
+    status_code = 503
+
+
 class ListeningFailed(TTSError):
     """A listening model failed on this recording; the message is the model's own (HTTP 500)."""
 
