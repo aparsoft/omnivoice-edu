@@ -33,7 +33,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import __version__, model
 from .config import MODEL_ID, SAMPLE_RATE, settings
-from .errors import TTSError
+from .errors import GpuLost, TTSError
+from .front import LOST_HEADER
 from .listening import routes as listening
 from .schemas import TTSJSONResponse, TTSRequest
 from .synthesis import SynthesisRequest, synthesize
@@ -45,6 +46,7 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-8s  %(message)s",
 )
 logger = logging.getLogger(__name__)
+GPU_LOST_EXIT = 75
 
 
 @asynccontextmanager
@@ -70,6 +72,13 @@ app = FastAPI(
 @app.exception_handler(TTSError)
 async def _tts_error_handler(request: Request, exc: TTSError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(GpuLost)
+async def _gpu_lost_handler(request: Request, exc: GpuLost) -> JSONResponse:
+    """Tell front.py, then leave: this process can never use the GPU again."""
+    asyncio.get_running_loop().call_later(0.4, os._exit, GPU_LOST_EXIT)
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)}, headers={LOST_HEADER: "1"})
 
 
 _bearer = HTTPBearer(auto_error=False)
