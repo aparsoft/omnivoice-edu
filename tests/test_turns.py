@@ -140,6 +140,41 @@ def test_a_cancelled_request_keeps_the_gpu_until_its_work_ends():
     assert done == ["slow", "next"], done
 
 
+def test_a_lost_gpu_stops_the_queue_and_an_ordinary_error_does_not():
+    from omnivoice_edu import turns as module
+    from omnivoice_edu.errors import GpuLost
+
+    def fails():
+        raise RuntimeError("CUDA error: unknown error")
+
+    async def go():
+        t = Turns(gpu_wait=1)
+        module.gpu_is_lost = lambda: False
+        try:
+            await t.run("x", None, fails)
+            raise AssertionError("no error")
+        except RuntimeError as e:
+            assert not isinstance(e, GpuLost)
+        assert await t.run("x", None, lambda: 5) == 5  # the queue goes on
+        module.gpu_is_lost = lambda: True
+        try:
+            await t.run("x", None, fails)
+            raise AssertionError("no error")
+        except GpuLost as e:
+            assert "unknown error" in str(e)
+        try:  # nobody is served by a process whose GPU is gone
+            await asyncio.wait_for(t.run("x", None, lambda: 5), 0.1)
+            raise AssertionError("served")
+        except asyncio.TimeoutError:
+            pass
+
+    before = module.gpu_is_lost
+    try:
+        asyncio.run(go())
+    finally:
+        module.gpu_is_lost = before
+
+
 if __name__ == "__main__":
     from tests.runner import run_tests
 
