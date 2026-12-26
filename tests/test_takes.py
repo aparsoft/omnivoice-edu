@@ -133,6 +133,8 @@ def test_the_voice_is_sent_the_respelling_and_the_request_can_bring_its_own():
     assert own.not_heard("The quay.", "ð ə k iː".split()) == []
     assert own.not_heard("The quay.", "ð ə k w eɪ".split()) == ["'quay' not heard with /kiː/"]
     assert Lexicon().spoken("Quay") == "Quay"
+    hindi = Lexicon({"same_sound": {"हड़ियां": "हड्डियाँ", "ऊर्जा": "ऊरजा"}})
+    assert hindi.folded("हड़ियां और ऊर्जा, ऊर्जावान") == "हड्डियाँ और ऊरजा, ऊर्जावान"
     for bad in ({"x": {}}, {"say_as": ["a"]}, {"say_as": {"a": 1}}):
         try:
             Lexicon(bad)
