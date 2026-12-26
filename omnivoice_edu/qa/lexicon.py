@@ -155,4 +155,5 @@ class Lexicon:
 
 
 def _any(words: dict) -> str:
-    return r"\b(" + "|".join(map(re.escape, words)) + r")\b"
+    # not \b: a Hindi vowel sign at the end of a word is no letter to it
+    return r"(?<![\w\u0900-\u097f])(" + "|".join(map(re.escape, words)) + r")(?![\w\u0900-\u097f])"
