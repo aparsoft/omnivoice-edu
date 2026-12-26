@@ -122,10 +122,12 @@ A word every film needs belongs in `omnivoice_edu/qa/lexicon.py` (it already has
 |---|---|
 | `edu_topics/voice.py`, `edu_lessons/voice.py` (`voice_sentence`) | Keep the cache folder and the person's `pick` and `reject`. Replace `transcribe`, `hear_sounds`, `hear_delivery`, `sound_problems`, `said_twice`, `breaks` and the `max(...)` choice with one `check` on all takes that are not rejected |
 | `manim_voiceover/services/omnivoice.py` | Replace the single `/tts/json` call with `best`; raise when `ok` is false |
-| `curriculum/maths_film.py`, `maths_short.py`, `utils/maths_scene.py`, `utils/grammar_voice.py` | Whichever of them records or judges a take itself: use `best` or `check` |
+| `manim_video_generator/curriculum/maths_film.py` (`check_take`) and `maths_short.py` (where `delivery_problems` is called) | Call `check` in place of `delivery_problems`; the `what` of every problem is the list these functions return |
+| `utils/grammar_voice.py` (`"delivery": vd.delivery_problems(...)`) | The same: keep the whole report of `check` with each measured take, and choose by its `best` |
+| `edu_topics/film_sound.py`, `edu_lessons/film_sound.py` | They hear the finished film. Keep them, and check the raw takes with `check` before that |
 | `local_folder/maths_film_scripts/retake.py` | Use `best` with `takes=5, max_takes=12` |
 | `clicks_in` / `hear_clicks` | Not needed: both clicks it was written for are found by the glitch check |
-| `curriculum/voice_delivery.py`, `edu_*/phonemes.py` | Do not extend them. A new rule goes into `omnivoice_edu/qa/`, so every film gets it |
+| `manim_video_generator/curriculum/voice_delivery.py`, `edu_*/voice_delivery.py`, `edu_*/phonemes.py` | Do not extend them. A new rule goes into `omnivoice_edu/qa/`, so every film gets it |
 
 `voice_sentence` then comes down to this:
 
