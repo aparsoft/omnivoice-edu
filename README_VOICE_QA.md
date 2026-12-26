@@ -153,7 +153,8 @@ Do it in this order:
 - Call the server through `client()` only. Never load Whisper, wav2vec2 or OmniVoice in your own process.
 - `Unavailable` and `ListeningFailed` are errors, never "the check passed". Stop, and say so.
 - **"The server … is older than /takes/check"**: the running server started before this version. It has to be restarted once, when nobody uses it: `client().holders()` is empty. Do not stop it while another session holds it.
-- The server gives every take its own turn. Two or three lines at a time from one session is enough.
+- **Do not start a server of your own to go faster.** When callers wait, the server starts a second worker by itself and stops it when it is quiet. All sessions share the one address.
+- Every take gets its own turn, so no session blocks the others. Two or three lines at a time from one session is enough.
 
 ## Where it lives
 
