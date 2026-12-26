@@ -15,6 +15,8 @@ MODEL_ID = "k2-fsa/OmniVoice"
 class Settings:
     host: str
     port: int
+    # GPU processes at the same time (front.py). The second one runs only while callers wait and the machine has room.
+    workers: int
     device: str
     dtype: str
     asr_device: Optional[str]
@@ -47,6 +49,7 @@ class Settings:
         return cls(
             host=env("OMNIVOICE_HOST", "0.0.0.0"),
             port=int(env("OMNIVOICE_PORT", "8444")),
+            workers=max(1, int(env("OMNIVOICE_WORKERS", "2"))),
             device=env("OMNIVOICE_DEVICE", "cuda:0"),
             dtype=env("OMNIVOICE_DTYPE", "float16"),
             asr_device=env("OMNIVOICE_ASR_DEVICE") or None,
