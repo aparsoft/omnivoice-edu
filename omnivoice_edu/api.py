@@ -5,6 +5,8 @@ Endpoints:
     POST /tts        – multipart form in, WAV file out
     POST /tts/json   – JSON in, base64 WAV out
     POST /listen/... – the machine's one Whisper and one phoneme model (listening/)
+    POST /takes/check – is a take fit for a film, and which of several is the best (qa/)
+    POST /tts/best   – record takes until one is good, and answer with it (qa/)
 
 Everything that uses the GPU goes through one first-come, first-served queue (turns.py).
 
@@ -36,6 +38,7 @@ from .config import MODEL_ID, SAMPLE_RATE, settings
 from .errors import GpuLost, TTSError
 from .front import LOST_HEADER
 from .listening import routes as listening
+from .qa import routes as takes
 from .schemas import TTSJSONResponse, TTSRequest
 from .synthesis import SynthesisRequest, synthesize
 from .turns import turns
@@ -99,6 +102,7 @@ def require_api_key(
 
 
 app.include_router(listening.router, dependencies=[Depends(require_api_key)])
+app.include_router(takes.router, dependencies=[Depends(require_api_key)])
 
 
 async def _run_synthesis(
