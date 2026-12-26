@@ -15,7 +15,8 @@ OmniVoice produces excellent speech, but a raw model call is not yet a service. 
 - **Fast repeat requests.** Each reference voice is encoded, and transcribed by Whisper if needed, once. After that it's reused from memory and from disk, including across restarts.
 - **It listens too.** With the `listening` extra the same server gives word times, text (Whisper) and phoneme scores (wav2vec2) for any recording, so programs on one machine share one copy of each model instead of loading their own.
 - **It judges its own takes.** `POST /tts/best` records a line several times, finds the mechanical "tsch", clicks and holes that Whisper does not hear, checks the words and the sounds, and answers with the best take. `POST /takes/check` judges takes you already have. See [README_VOICE_QA.md](README_VOICE_QA.md).
-- **Service basics.** All GPU work waits in one first-come-first-served queue and runs in a worker thread, so `/health` stays responsive. The server also offers optional Bearer-token auth, a sandboxed voices directory, and version reporting.
+- **A second worker when it is needed.** When callers have been waiting for 5 seconds and the machine has room, a second GPU process starts by itself and leaves again when it is quiet (see [Implementation notes](#implementation-notes)).
+- **Service basics.** GPU work waits in a first-come-first-served queue and runs in a worker thread, so `/health` stays responsive. The server also offers optional Bearer-token auth, a sandboxed voices directory, and version reporting.
 
 Measured on an RTX PRO 4500 (Blackwell) with `num_step=32`: 43 seconds of cloned speech is generated in about 3 seconds.
 
@@ -23,7 +24,7 @@ Measured on an RTX PRO 4500 (Blackwell) with `num_step=32`: 43 seconds of cloned
 
 - Python 3.10+ (tested on 3.12)
 - An NVIDIA GPU with CUDA. Tested with CUDA 12.8 on an RTX PRO 4500 Blackwell (32 GB).
-- About 2 GB of VRAM for OmniVoice at rest. With the listening models in use, 4 to 9 GB; they leave the GPU when idle
+- About 2 GB of VRAM for OmniVoice at rest. With the listening models in use, 4 to 9 GB; they leave the GPU when idle. The second worker needs as much again (about 6 GB), and about 3 GB of RAM
 
 ## Installation
 
@@ -80,6 +81,7 @@ curl -s http://localhost:8444/tts/json \
 |---|---|---|
 | `OMNIVOICE_HOST` | `0.0.0.0` | Bind address |
 | `OMNIVOICE_PORT` | `8444` | Port |
+| `OMNIVOICE_WORKERS` | `2` | GPU processes at the same time. The second one runs only while callers wait and the machine has room. `1` turns it off |
 | `OMNIVOICE_DEVICE` | `cuda:0` | Device for the TTS model |
 | `OMNIVOICE_DTYPE` | `float16` | `float16`, `bfloat16` or `float32` |
 | `OMNIVOICE_VOICES_DIR` | `voices` | The only directory `ref_audio_path` may read from |
@@ -275,7 +277,9 @@ For short texts, or when the caller controls segmentation, set `skip_chunking: t
 
 **One queue.** Speech, word times, text and phonemes take turns in the order they arrived (`turns.py`). A waiting request holds no thread, a caller that has gone away is skipped, and a full GPU is waited for. Nothing falls back to a smaller model: a busy machine makes you wait, it never changes the answer. Set long client timeouts (the bundled client uses an hour).
 
-**A lost GPU repairs itself.** After an error such as "CUDA error: unknown error", CUDA fails on every later call of that process; nothing but a new process helps. So the server is two processes. `front.py` takes the requests and never touches the GPU. Behind it runs the GPU process (`api.py`). When a call fails, the GPU process does one tiny sum on the GPU: if that fails too, it leaves, a new one starts, and every request that was running or waiting is asked again in its order. Callers only wait longer. A request that breaks the GPU three times is refused, and after five restarts in ten minutes the server ends. `/health` shows `restarts` and `last_restart`; during a restart its `status` is `restarting`.
+**Two workers when there is a queue.** One GPU process does one thing at a time and leaves most of the GPU idle. So `front.py` starts a helper, a second GPU process with its own models, when requests have been waiting for about 5 seconds. It is ready 5 to 10 seconds later, and each request then goes to the worker with the fewest. After 5 minutes without work it stops. It starts only when 9 GB of GPU memory and 6 GB of RAM are free and the load is at most 1.25 for each processor; otherwise one worker goes on alone and the room is checked again every 15 seconds. Measured with two servers and mixed work: 2.0 times as much in the same time. Measured with six callers that record, check and listen: 43 lines a minute instead of 32, and 8 s for a line instead of 16 s. `/health` lists the workers in `workers`, and `queue` counts all of them together.
+
+**A lost GPU repairs itself.** After an error such as "CUDA error: unknown error", CUDA fails on every later call of that process; nothing but a new process helps. So the GPU work has a process of its own. `front.py` takes the requests and never touches the GPU. Behind it runs the GPU process (`api.py`). When a call fails, the GPU process does one tiny sum on the GPU: if that fails too, it leaves, a new one starts, and every request that was running or waiting is asked again in its order. Callers only wait longer. A request that breaks the GPU three times is refused, and after five restarts in ten minutes the server ends. `/health` shows `restarts` and `last_restart`; during a restart its `status` is `restarting`.
 
 **One Whisper for two programs.** stable-ts and the transformers pipeline give slightly different texts and times, and callers depend on each. Their checkpoints hold the same numbers, so the server loads both programs and points their layers at one set of weights, after checking that each tensor is equal bit for bit. Asking for another Whisper model swaps it in; only one is loaded at a time.
 
@@ -285,13 +289,13 @@ The engine is independent of the web layer: `synthesis.py` raises plain exceptio
 
 ```
 omnivoice_edu/
-├── front.py         takes every request, replaces the GPU process when its GPU is lost
+├── front.py         takes every request, starts a second GPU process when callers wait, replaces one whose GPU is lost
 ├── api.py           the GPU process, a FastAPI app: routes, Bearer auth, error mapping
 ├── synthesis.py     the pipeline: preprocess → chunk → batched generate → WAV
 ├── voices.py        voices-directory sandbox and the voice-prompt cache
 ├── audio.py         chunk joining, leading-silence trim, volume, WAV encoding
 ├── model.py         model loading, version reporting
-├── turns.py         the one queue for the GPU
+├── turns.py         the queue of a GPU process
 ├── client.py        the client every program uses (one file, needs only requests)
 ├── listening/
 │   ├── whisper.py        word times and text, one set of weights
@@ -329,7 +333,7 @@ python -m tests.test_turns          # the queue: order, waiting for the GPU, cal
 python -m tests.test_listening      # shared weights, options, uploads, unloading (tiny models, CPU)
 python -m tests.test_client         # starting, leases, retries
 python -m tests.test_takes          # judging takes and choosing between them (models faked)
-python -m tests.test_front          # a lost GPU process is replaced, no request is lost (--gpu: with a real CUDA error)
+python -m tests.test_front          # the second worker comes and goes, a lost GPU process is replaced, no request is lost (--gpu: with a real CUDA error)
 ```
 
 The API tests expect a running server. Point them elsewhere with `TTS_API_URL`, and choose reference voices with `TTS_TEST_VOICE_EN`, `TTS_TEST_VOICE_HI` and `TTS_TEST_VOICE_FILE`.
