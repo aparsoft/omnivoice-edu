@@ -6,6 +6,7 @@ a wrong, held or rushed sound is the caller's rule, and stays in the caller's re
 
 from __future__ import annotations
 
+import functools
 import gc
 import io
 import json
@@ -62,6 +63,7 @@ def unload() -> None:
     logger.info("Phoneme model unloaded")
 
 
+@functools.lru_cache(maxsize=1)
 def vocabulary() -> list[str]:
     """The phoneme of each column of the score table."""
     from huggingface_hub import hf_hub_download
@@ -100,13 +102,18 @@ def samples(path: str) -> np.ndarray:
     return np.frombuffer(out.stdout, np.float32)
 
 
-def scores(path: str) -> tuple[bytes, int]:
-    """(the log-probability table as a ``.npy`` file, float32, frames x phonemes; the number of samples heard)."""
+def table(path: str) -> tuple[np.ndarray, int]:
+    """(log-probabilities, float32, frames x phonemes; the number of samples heard)."""
     x = samples(path)
     fe, model, device = _load()
     with torch.inference_mode():
         v = fe(x, sampling_rate=RATE, return_tensors="pt").input_values.to(device)
-        table = model(v).logits.log_softmax(-1)[0].cpu().numpy()
+        return model(v).logits.log_softmax(-1)[0].cpu().numpy(), len(x)
+
+
+def scores(path: str) -> tuple[bytes, int]:
+    """``table`` as a ``.npy`` file, and the number of samples heard."""
+    rows, n = table(path)
     buf = io.BytesIO()
-    np.save(buf, table, allow_pickle=False)
-    return buf.getvalue(), len(x)
+    np.save(buf, rows, allow_pickle=False)
+    return buf.getvalue(), n
