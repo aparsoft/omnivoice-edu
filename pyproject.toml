@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnivoice-edu"
-version = "0.2.0"
+version = "0.3.0"
 description = "OmniVoice TTS server that speaks math, LaTeX, currency and educational content correctly"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -27,11 +27,12 @@ dependencies = [
     "python-multipart>=0.0.9",
     "soundfile>=0.12",
     "numpy>=1.26",
+    "num2words>=0.5.14",
 ]
 
 [project.optional-dependencies]
 test = ["requests>=2.31"]
-# The /listen endpoints: Whisper (two programs, one set of weights) and the phoneme model.
+# The /listen, /takes and /tts/best endpoints (they also need ffmpeg and espeak-ng): Whisper (two programs, one set of weights) and the phoneme model.
 # stable-ts and openai-whisper are pinned: a new version can move word times.
 listening = ["openai-whisper==20250625", "stable-ts==2.19.1", "requests>=2.31"]
 
@@ -44,3 +45,6 @@ Company = "https://aparsoft.com"
 
 [tool.setuptools.packages.find]
 include = ["omnivoice_edu*"]
+
+[tool.setuptools.package-data]
+"omnivoice_edu.qa" = ["glitch.npz", "usual.json"]
