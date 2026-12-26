@@ -9,6 +9,9 @@ Never load Whisper or a phoneme model in your own process. Ask the shared server
     table, samples = client.sounds("take.wav") # log-probabilities, 20 ms frames x phonemes (NumPy)
     client.vocabulary()                        # the phoneme of each column of that table
 
+    client.best("Heat flows from hot to cold.", "narrator.wav", "line.wav", speed=0.8)   # record, judge, keep the best
+    client.check(["t1.wav", "t2.wav"], "Heat flows from hot to cold.", "narrator.wav")   # judge takes you have
+
 A call starts the server if it is down, waits its turn in the server's queue (up to ``WAIT`` seconds), and asks again
 if the server was restarted under it. It never falls back to another model: it answers, or it raises.
 
@@ -19,6 +22,7 @@ While a program uses the server it holds a *lease*, a small file that says so. T
 from __future__ import annotations
 
 import atexit
+import base64
 import fcntl
 import io
 import json
@@ -184,20 +188,16 @@ def _leave(pid: int) -> None:
 
 
 # ── listening ─────────────────────────────────────────────────────────────────────────────────────────────────
-def _post(
-    what: str, path: os.PathLike | str, data: Optional[dict] = None
-) -> requests.Response:
-    path = Path(path)
-    audio = path.read_bytes()
+def _ask(route: str, what: str, **body: Any) -> requests.Response:
+    """POST to the server, started when it is down and asked again when it was restarted under us."""
     last: Any = None
     for n in range(TRIES):
         _hold()
         start()
         try:
             r = requests.post(
-                f"{url()}/listen/{what}", files={"audio": (path.name, audio)}, data=data or {},
-                headers=_headers(), timeout=(10, WAIT),
-            )  # fmt: skip
+                f"{url()}{route}", headers=_headers(), timeout=(10, WAIT), **body
+            )
         except (
             requests.ConnectionError
         ) as e:  # stopped or restarted under us: start it, ask again
@@ -206,7 +206,7 @@ def _post(
             continue
         except requests.Timeout as e:
             raise Unavailable(
-                f"No answer from {url()} in {WAIT:.0f} s for {path.name}"
+                f"No answer from {url()} in {WAIT:.0f} s for {what}"
             ) from e
         if r.status_code == 200:
             return r
@@ -216,12 +216,20 @@ def _post(
             detail = r.text[:300]
         if r.status_code == 404:
             raise Unavailable(
-                f"The server on {url()} is older than the shared listening models: restart it when `holders()` is empty"
+                f"The server on {url()} is older than {route}: restart it when `holders()` is empty"
             )
         if r.status_code in (401, 501, 503):
             raise Unavailable(f"{url()} cannot listen now ({r.status_code}): {detail}")
-        raise ListeningFailed(f"{path.name}: {detail}")
+        raise ListeningFailed(f"{what}: {detail}")
     raise Unavailable(f"Lost the server on {url()} {TRIES} times: {last}")
+
+
+def _post(
+    what: str, path: os.PathLike | str, data: Optional[dict] = None
+) -> requests.Response:
+    path = Path(path)
+    files = {"audio": (path.name, path.read_bytes())}
+    return _ask(f"/listen/{what}", path.name, files=files, data=data or {})
 
 
 def words(path, model: Optional[str] = None, **options) -> dict:
@@ -263,3 +271,40 @@ def vocabulary() -> list[str]:
         r.raise_for_status()
         _vocabulary = r.json()["phonemes"]
     return _vocabulary
+
+
+# ── takes: is this recording good, which one is the best ──────────────────────────────────────────────────────
+def check(takes, text: str, voice: str, ref_text: Optional[str] = None, lexicon: Optional[dict] = None) -> dict:
+    """Judge one take, or several takes of the same line: ``{"best", "ok", "clean", "order", "takes": [report, ...]}``.
+
+    ``text`` is the line as the listener should hear it, ``voice`` the voice file the takes were made with
+    (``"aa_en_female.wav"``). ``best`` and ``order`` are places in ``takes``. ``ok`` false: even the best take has a
+    fault, so record new ones."""
+    paths = [Path(takes)] if isinstance(takes, (str, os.PathLike)) else [Path(p) for p in takes]
+    if not paths:
+        raise ValueError("No takes to check")
+    data = {"text": text, "ref_audio_path": voice, "lexicon": json.dumps(lexicon or {})}
+    if ref_text:
+        data["ref_text"] = ref_text
+    files = [("audio", (p.name, p.read_bytes())) for p in paths]
+    return _ask("/takes/check", f"{len(paths)} takes of {text[:60]!r}", files=files, data=data).json()
+
+
+def best(text: str, voice: str, out, all_takes=None, **options) -> dict:
+    """Record takes of a line until one is good, and write the best one to ``out`` (WAV). Returns what ``check`` returns.
+
+    ``options``: ``speed``, ``num_step``, ``volume``, ``ref_text``, ``takes`` (3), ``max_takes`` (7), ``lexicon``.
+    ``all_takes``: a folder that gets every take as ``t1.wav``, ``t2.wav`` ..."""
+    body = {"text": text, "ref_audio_path": voice, "keep_all": all_takes is not None, **options}
+    answer = _ask("/tts/best", repr(text[:60]), json=body).json()
+    _write(Path(out), answer.pop("audio_base64"))
+    for n, wav in enumerate(answer.pop("all_audio_base64", []), 1):
+        _write(Path(all_takes) / f"t{n}.wav", wav)
+    return answer
+
+
+def _write(path: Path, audio: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    part.write_bytes(base64.b64decode(audio))
+    part.replace(path)
