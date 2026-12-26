@@ -3,6 +3,7 @@
 Run: python -m tests.test_client
 """
 
+import base64
 import io
 import json
 import tempfile
@@ -164,6 +165,33 @@ def test_a_server_that_is_up_is_not_started_again():
     with _Fake() as f:
         client.start()
         assert not f.ran
+
+
+def test_check_sends_every_take_and_best_writes_the_file():
+    verdict = {"best": 1, "ok": True, "takes": [{}, {}]}
+    with _Fake((200, verdict)) as f, tempfile.TemporaryDirectory() as d:
+        takes = [Path(d) / "a.wav", Path(d) / "b.wav"]
+        [p.write_bytes(b"take " + p.name.encode()) for p in takes]
+        assert client.check(takes, "Hi.", "v.wav", lexicon={"say_as": {"a": "b"}}) == verdict
+        path, body = f.posts[0]
+        assert path == "/takes/check" and b"take a.wav" in body and b"take b.wav" in body and b"v.wav" in body
+    audio = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    answer = verdict | {"audio_base64": audio(b"two"), "all_audio_base64": [audio(b"one"), audio(b"two")]}
+    with _Fake((200, answer)) as f, tempfile.TemporaryDirectory() as d:
+        r = client.best("Hi.", "v.wav", Path(d) / "x" / "line.wav", all_takes=Path(d) / "all", speed=0.8)
+        assert r == verdict and (Path(d) / "x" / "line.wav").read_bytes() == b"two"
+        assert (Path(d) / "all" / "t1.wav").read_bytes() == b"one"
+        sent = json.loads(f.posts[0][1])
+        assert sent["speed"] == 0.8 and sent["keep_all"] and sent["ref_audio_path"] == "v.wav"
+
+
+def test_a_server_without_the_new_endpoints_is_named():
+    with _Fake((404, {"detail": "Not Found"})), tempfile.NamedTemporaryFile(suffix=".wav") as t:
+        try:
+            client.check(t.name, "Hi.", "v.wav")
+            raise AssertionError("passed")
+        except client.Unavailable as e:
+            assert "older" in str(e)
 
 
 if __name__ == "__main__":
