@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -91,7 +92,9 @@ def get_voice_clone_prompt(ref_audio_path: str, ref_text: Optional[str]):
         finally:
             if lend:
                 model._asr_pipe = None
-        prompt.save(str(cache_file))
+        part = cache_file.with_suffix(f".{os.getpid()}.part")  # another worker may be reading or writing the same voice
+        prompt.save(str(part))
+        os.replace(part, cache_file)
 
     _PROMPT_CACHE[key] = prompt
     if len(_PROMPT_CACHE) > _PROMPT_CACHE_SIZE:
