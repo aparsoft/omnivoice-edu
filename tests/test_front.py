@@ -47,7 +47,7 @@ def work(n, how):
         broken.append(1)
         raise RuntimeError("CUDA error: unknown error")
     if how == "bad": raise ValueError("bad recording")
-    time.sleep(0.05)
+    time.sleep(0.4 if how == "slow" else 0.05)
     return float((torch.ones(8, device="cuda") * 2).sum()) if real else n
 
 @app.post("/work/{{n}}")
@@ -65,8 +65,8 @@ uvicorn.run(app, uds=sys.argv[-1], log_level="warning")
 
 
 class _Server:
-    def __init__(self, never=False, real=False):
-        self.never, self.real = never, real
+    def __init__(self, never=False, real=False, app="pause=0"):
+        self.never, self.real, self.app = never, real, app
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -79,8 +79,10 @@ class _Server:
             self.port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}"
         code = (
-            "import sys, uvicorn; from omnivoice_edu.front import make_app; "
-            f"uvicorn.run(make_app([sys.executable, {str(self.box / 'worker.py')!r}], pause=0), "
+            "import asyncio, sys, uvicorn; from omnivoice_edu.front import make_app\n"
+            "async def yes(): return True\n"
+            "async def no(): return False\n"
+            f"uvicorn.run(make_app([sys.executable, {str(self.box / 'worker.py')!r}], {self.app}), "
             f"host='127.0.0.1', port={self.port}, log_level='warning')"
         )
         self.err = open(self.box / "err", "w")
@@ -176,6 +178,53 @@ def test_it_gives_up_after_five_restarts_that_did_not_help():
 def test_a_worker_that_never_starts_ends_the_server():
     with _Server(never=True) as s:
         assert s.proc.wait(30) != 0 and s.starts() == 1
+
+
+HELPED = "pause=0, most=2, room=yes, busy_for=0.4, idle_for=1.5"
+
+
+def _crowd(s, n=30, how="slow"):
+    """(status codes, the pids that answered, the most workers seen) of ``n`` requests at once."""
+    with ThreadPoolExecutor(n) as pool:
+        jobs, most = [pool.submit(s.ask, k, how) for k in range(n)], 0
+        while not all(j.done() for j in jobs):
+            most = max(most, len(s.health()["workers"]))
+            time.sleep(0.05)
+    answers = [j.result() for j in jobs]
+    assert all(a.json().get("n", k) == k for k, a in enumerate(answers))
+    return [a.status_code for a in answers], {a.json().get("pid") for a in answers}, most
+
+
+def test_a_helper_comes_when_callers_wait_and_leaves_when_nobody_does():
+    with _Server(app=HELPED) as s:
+        assert len(s.health()["workers"]) == 1
+        with ThreadPoolExecutor(6) as pool:  # six callers, each asks again when it is answered
+            got = list(pool.map(lambda c: [s.ask(k, "slow").json()["pid"] for k in range(12)], range(6)))
+        assert len({p for pids in got for p in pids}) == 2 and s.starts() == 2
+        helper = ({p for pids in got for p in pids} - {s.health()["pid"]}).pop()
+        end = time.monotonic() + 20
+        while len(s.health()["workers"]) > 1 and time.monotonic() < end:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        assert len(s.health()["workers"]) == 1 and not Path(f"/proc/{helper}").exists()
+        assert s.ask(1).status_code == 200
+
+
+def test_no_helper_without_room_or_when_one_worker_is_the_limit():
+    for app in (HELPED.replace("yes", "no"), HELPED.replace("most=2", "most=1")):
+        with _Server(app=app) as s:
+            codes, pids, most = _crowd(s, 10)
+            assert codes == [200] * 10 and len(pids) == 1 and most == 1 and s.starts() == 1
+
+
+def test_with_two_workers_a_lost_gpu_still_costs_nobody_their_answer():
+    with _Server(app=HELPED) as s:
+        _crowd(s, 10)
+        with ThreadPoolExecutor(12) as pool:
+            jobs = [pool.submit(s.ask, n, "die" if n == 50 else "once" if n == 53 else "slow") for n in range(48, 60)]
+        answers = [j.result() for j in jobs]
+        assert [a.status_code for a in answers] == [200] * 12, [a.text for a in answers]
+        assert [a.json()["n"] for a in answers] == list(range(48, 60))
 
 
 def test_no_worker_is_left_behind():
