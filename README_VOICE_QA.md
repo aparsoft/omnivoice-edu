@@ -6,9 +6,10 @@ For the sessions that make films, shorts and question videos with this server. R
 
 1. **Record a line with `client.best(...)`.** It records 3 takes, checks each one, records up to 7 when none is clean, and writes the best take to your file.
 2. **Have takes already? `client.check(takes, text, voice)`** gives the same verdict on them.
-3. **`ok` is false → the line does not go into a film.** Record again or reword the line. If it still fails, a person listens.
-4. **Never process the audio** to remove a fault (no cutting, filtering, stretching). A bad take is replaced by a new take.
-5. **Whisper alone is not a check.** It let through every planted noise burst, stutter and click in the test below.
+3. **`ok` is false → the line does not go into a film.** The session records again or rewords the line by itself, until `ok` is true.
+4. **Nobody is asked to listen.** The server's choice is final. Never send the founder takes to compare, a "hear both" list, or a line to approve.
+5. **Never process the audio** to remove a fault (no cutting, filtering, stretching). A bad take is replaced by a new take.
+6. **Whisper alone is not a check.** It let through every planted noise burst, stutter and click in the test below.
 
 ## Why this exists
 
@@ -42,7 +43,7 @@ The same takes were judged by the manim checks (unchanged) and by the new check.
 - **Soft, very short ticks:** about 7 in 10 at a line that also flags 5% of ordinary takes.
 - **Other voices give more false alarms.** Share of ordinary takes flagged: `aa_en_female` 4%, `aa_en_math_male_1` 4%, `aa_hi_female` 1%, `aa_hi_male` 11%, `af_heart` 10%. A false alarm costs one more take, nothing else.
 - **Hindi has fewer checks:** glitch, words, stops and broken flow. There is no sound check. Whisper also misspells Hindi, so `ok` can be false for a right take: read `heard` before you reword the line.
-- The planted glitches are imitations, and few real rejected takes exist. **Keep every take a person rejects**, with its text and the reason: they are the test for the next version.
+- The planted glitches are imitations, and few real rejected takes exist. If the founder ever reports a bad sound without being asked, keep that take with its text and the reason: it is a test for the next version.
 
 ## Recording a line
 
@@ -95,15 +96,15 @@ Send **all the takes of a line together**, also after recording more: the choice
 | `problems` | `glitch`, `words` or `sounds`: a fault a listener would call wrong | never use the take |
 | `doubts` | `delivery` (rushed, cut off, added syllable), `held`, `breaks`: weaker signs, often wrong about a good take | nothing by hand: they already count in the choice |
 | `ok` | the best take has no problem | false: stop, the line is not ready |
-| `clean` | no problem and no doubt | false with `ok` true: usable; a good place to listen first |
-| `odd_words` | words that sounded unlike their usual form | for a person's listening list, not a verdict |
+| `clean` | no problem and no doubt | false with `ok` true: use the take, nothing to do |
+| `odd_words` | words that sounded unlike their usual form | information only, nothing to do |
 | `checker` | the version that judged | keep it with a cached verdict; check again when it changes |
 
 **When `ok` is false:** read `problems`.
 - `glitch`: ask again with more takes (`takes=5, max_takes=12`).
 - `words` or `sounds` on the same word in every take: the voice cannot say that word. Add a `say_as`, or reword the line.
 - A right word that Whisper only spells differently: add a `same_sound`.
-- Still failing: put the take on the person's listening list with `what` and `at`. Never lower a limit to make it pass.
+- Still failing after 12 takes: reword the line or split it into two sentences, and record again. Repeat until `ok` is true. Never lower a limit, and never pass the line on to the founder.
 
 ### Words that need help
 
@@ -114,13 +115,13 @@ lexicon={"say_as": {"nichrome": "nai-krome"},      # what the voice is sent; the
          "must_hear": {"moist": "m oɪ"}}           # sounds that must be heard
 ```
 
-A word every film needs belongs in `omnivoice_edu/qa/lexicon.py` (it already has the words from `edu_topics/voice.py` and `edu_lessons/voice.py`). Tell the founder instead of keeping a second list.
+A word every film needs belongs in `omnivoice_edu/qa/lexicon.py` (it already has the words from `edu_topics/voice.py` and `edu_lessons/voice.py`). Add it there and run `python -m tests.test_takes`, instead of keeping a second list. Until the server's next restart, send it with `lexicon` too.
 
 ## What to change in each pipeline
 
 | Where | Change |
 |---|---|
-| `edu_topics/voice.py`, `edu_lessons/voice.py` (`voice_sentence`) | Keep the cache folder and the person's `pick` and `reject`. Replace `transcribe`, `hear_sounds`, `hear_delivery`, `sound_problems`, `said_twice`, `breaks` and the `max(...)` choice with one `check` on all takes that are not rejected |
+| `edu_topics/voice.py`, `edu_lessons/voice.py` (`voice_sentence`) | Keep the cache folder, and any `pick` or `reject` already in it. Replace `transcribe`, `hear_sounds`, `hear_delivery`, `sound_problems`, `said_twice`, `breaks` and the `max(...)` choice with one `check` on all takes that are not rejected |
 | `manim_voiceover/services/omnivoice.py` | Replace the single `/tts/json` call with `best`; raise when `ok` is false |
 | `manim_video_generator/curriculum/maths_film.py` (`check_take`) and `maths_short.py` (where `delivery_problems` is called) | Call `check` in place of `delivery_problems`; the `what` of every problem is the list these functions return |
 | `utils/grammar_voice.py` (`"delivery": vd.delivery_problems(...)`) | The same: keep the whole report of `check` with each measured take, and choose by its `best` |
@@ -133,20 +134,22 @@ A word every film needs belongs in `omnivoice_edu/qa/lexicon.py` (it already has
 
 ```python
 def judge(folder, text, voice, rejected):
-    """The best take of a folder, a person's word first."""
+    """The best take of a folder."""
     takes = [p for p in sorted(folder.glob("t*.wav")) if p.name not in rejected]
     r = client().check(takes, text, voice)
     return takes[r["best"]], r
 ```
 
-**A person's word always wins.** A `pick` is used even when the check has a doubt, and a `reject` is never used again even when `ok` is true.
+**One judge.** The server decides. Do not run the old checks beside it as a second vote: all of them together flag 38% of ordinary takes. When the old choice was another take, use the server's and say nothing.
+
+A take the founder refused earlier stays refused. That is a record, not a step: do not ask for new ones.
 
 Do it in this order:
 1. Change one pipeline and run it on one film.
-2. Compare with the old choice of takes, and have a person listen to the lines where the two differ.
-3. Then change the next pipeline.
+2. Every line has `ok` true: change the next pipeline.
+3. Keep the verdicts next to the film (`ok`, number of takes, `problems`), so a later problem can be traced.
 
-**Films that are already finished:** run `check` on the take each line used. List the lines with a `glitch`, the highest score first, for a person to hear. Re-record only those that person confirms: about 4 in 100 good takes are flagged too.
+**Films that are already finished:** run `check` on the take each line used. Record every line with a `glitch` again with `best`, and render the film again. About 4 in 100 good takes are flagged too; that only costs a new take.
 
 ## Rules
 
