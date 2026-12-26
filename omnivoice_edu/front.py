@@ -7,6 +7,11 @@ server went on answering errors to everybody, with ``/health`` saying "ok", unti
 Now the worker (``api.py``) checks the GPU after a failed call. When the GPU is lost it leaves, this process starts a
 new one, and the requests that were running or waiting are asked again in their order. The caller only waits longer.
 
+Two workers when they are needed: one worker does one thing at a time and leaves most of the GPU idle, and two do about
+twice the work in the same time (measured 26 Dec 2026). So when callers have been waiting for ``BUSY_FOR`` seconds and
+the machine has room, ``Pool`` starts a helper beside the first worker; after ``IDLE_FOR`` seconds without work it is
+stopped again. Each request goes to the worker with the fewest requests.
+
 * No torch here: this process never touches the GPU, so nothing of it can break with it.
 * A request that itself breaks the GPU ``MAX_LOST`` times is refused, so it cannot stop everyone else for ever.
 * ``MAX_RESTARTS`` within ``RESTART_WINDOW`` seconds means a restart does not help: the server ends, as it did before.
@@ -33,12 +38,19 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .config import settings
+
 logger = logging.getLogger(__name__)
 
 LOST_HEADER = "x-gpu-lost"  # the worker's answer to the request that found the GPU gone
 MAX_LOST = 3
 MAX_RESTARTS = 5
 RESTART_WINDOW = 600.0
+BUSY_FOR = 5.0  # s that callers must have been waiting before a helper is started
+IDLE_FOR = 300.0  # s without a request after which the helper is stopped
+AGAIN_AFTER = 600.0  # s before another try when a helper did not start or kept failing
+GPU_ROOM = 9.0  # GB of the GPU that must be free for a helper (it uses about 5.5)
+RAM_ROOM = 6.0  # GB of memory that must be free (it uses about 3)
 _HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"}
 
 
@@ -59,6 +71,8 @@ class Worker:
         self._ends: deque[float] = deque(maxlen=MAX_RESTARTS)
         self._stopping = False
         self.failed: Optional[str] = None
+        self.asked = 0  # requests it has now: the one it works on and those that wait in its queue
+        self.last_asked = time.monotonic()
         self.restarts = 0
         self.last_restart: Optional[str] = None
         self.http = httpx.AsyncClient(
@@ -136,6 +150,99 @@ class Worker:
         self._dir.cleanup()
 
 
+async def has_room() -> bool:
+    """Whether the machine can carry a helper: GPU memory, memory, and a load the processors keep up with."""
+    try:
+        ask = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+        proc = await asyncio.create_subprocess_exec(
+            *ask, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 10)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return False
+        gpu = int(settings.device.partition(":")[2] or 0)
+        gpu_free = float(out.decode().splitlines()[gpu]) / 1024
+        memory = dict(line.split(":") for line in Path("/proc/meminfo").read_text().splitlines())
+        free = float(memory["MemAvailable"].split()[0]) / 2**20
+        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except (OSError, ValueError, IndexError, KeyError):  # no NVIDIA GPU, or not Linux: one worker is right
+        return False
+    return gpu_free >= GPU_ROOM and free >= RAM_ROOM and load <= 1.25
+
+
+class Pool:
+    """The first worker, always there, and a helper while it is needed."""
+
+    def __init__(
+        self,
+        command: Optional[Sequence[str]] = None,
+        pause: float = 10.0,
+        most: int = 1,
+        room=has_room,
+        busy_for: float = BUSY_FOR,
+        idle_for: float = IDLE_FOR,
+    ):
+        self._new = lambda: Worker(command, pause)
+        self._most, self._room, self._busy_for, self._idle_for = most, room, busy_for, idle_for
+        self._keepers: dict[Worker, asyncio.Task] = {}
+        self._not_before = 0.0
+        self.first = self._new()
+        self.workers = [self.first]
+
+    def start(self, worker: Worker) -> asyncio.Task:
+        self._keepers[worker] = asyncio.create_task(worker.keep())
+        return self._keepers[worker]
+
+    async def pick(self) -> Worker:
+        """The ready worker with the fewest requests. Raises ``Down`` when there will be none."""
+        while True:
+            ready = [w for w in self.workers if w.is_ready()]
+            if ready:
+                return min(ready, key=lambda w: w.asked)
+            await self.first.ready()
+
+    async def watch(self) -> None:
+        """Start a helper when callers wait, stop it when nobody does."""
+        busy, last = 0.0, time.monotonic()  # s that callers waited; a moment without one takes only half as much off
+        while True:
+            await asyncio.sleep(min(1.0, self._busy_for / 4))
+            now = time.monotonic()
+            step, last = now - last, now
+            for w in self.workers[1:]:
+                if w.failed:
+                    logger.error("The helper is given up: %s", w.failed)
+                    self._not_before = now + AGAIN_AFTER
+                    await self._remove(w)
+                elif w.is_ready() and not w.asked and now - w.last_asked > self._idle_for:
+                    logger.info("The helper had no work for %.0f s: stopped", self._idle_for)
+                    await self._remove(w)
+            waiting = sum(w.asked for w in self.workers) > len(self.workers)
+            busy = min(busy + step, self._busy_for) if waiting else max(busy - step / 2, 0.0)
+            if len(self.workers) >= self._most or busy < self._busy_for or now < self._not_before:
+                continue
+            if not self.first.is_ready():  # it is being replaced: one thing at a time
+                continue
+            if not await self._room():
+                self._not_before = time.monotonic() + 15 * min(1.0, self._busy_for)
+                continue
+            logger.info("Callers are waiting and there is room: starting a helper")
+            helper = self._new()
+            self.workers.append(helper)
+            self.start(helper)
+
+    async def _remove(self, worker: Worker) -> None:
+        self.workers.remove(worker)  # first, so no request is given to it any more
+        await worker.stop()
+        self._keepers.pop(worker).cancel()
+
+    async def stop(self) -> None:
+        await asyncio.gather(*(w.stop() for w in self.workers))
+        for task in self._keepers.values():
+            task.cancel()
+
+
 def _answer(r: httpx.Response) -> Response:
     headers = {k: v for k, v in r.headers.items() if k.lower() not in _HOP}
     return Response(r.content, status_code=r.status_code, headers=headers)
@@ -159,7 +266,7 @@ async def _unless_left(request: Request, work):
 
 
 async def forward(request: Request) -> Response:
-    worker: Worker = request.app.state.worker
+    pool: Pool = request.app.state.pool
     body = await request.body()
     path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
     headers = [(k, v) for k, v in request.headers.items() if k.lower() not in _HOP]
@@ -167,12 +274,16 @@ async def forward(request: Request) -> Response:
     async def ask() -> Response:
         lost = 0
         while True:
-            await worker.ready()
+            worker = await pool.pick()
+            worker.asked += 1
             try:
                 r = await worker.http.request(request.method, path, content=body, headers=headers)
             except httpx.TransportError:  # the worker ended under it, which is not this request's doing: ask the next one
                 await asyncio.sleep(0.1)
                 continue
+            finally:
+                worker.asked -= 1
+                worker.last_asked = time.monotonic()
             if LOST_HEADER not in r.headers:
                 return _answer(r)
             lost += 1
@@ -188,38 +299,74 @@ async def forward(request: Request) -> Response:
     return answer or Response(status_code=499)
 
 
-async def health(request: Request) -> JSONResponse:
-    """The worker's own report and how often it was replaced. Answers at once, also during a restart."""
-    worker: Worker = request.app.state.worker
-    more = {"restarts": worker.restarts, "last_restart": worker.last_restart}
+async def _report(worker: Worker) -> Optional[httpx.Response]:
     if worker.is_ready():
         try:
-            r = await worker.http.get("/health", timeout=8)
-            return JSONResponse({**r.json(), **more}, r.status_code)
-        except (httpx.HTTPError, ValueError):
+            return await worker.http.get("/health", timeout=8)
+        except httpx.HTTPError:
             pass
-    return JSONResponse({"status": "failed" if worker.failed else "restarting", **more}, 503 if worker.failed else 200)
+    return None
 
 
-def make_app(command: Optional[Sequence[str]] = None, pause: float = 10.0) -> Starlette:
+async def health(request: Request) -> JSONResponse:
+    """The first worker's own report, the queues of all workers together, and how often one was replaced. Answers at
+    once, also during a restart."""
+    pool: Pool = request.app.state.pool
+    workers = list(pool.workers)
+    answers = await asyncio.gather(*(_report(w) for w in workers))
+    more = {
+        "restarts": sum(w.restarts for w in workers),
+        "last_restart": max((w.last_restart for w in workers if w.last_restart), default=None),
+        "workers": [{"ready": w.is_ready(), "requests": w.asked, "restarts": w.restarts} for w in workers],
+    }
+    answer = next((r for r in answers if r is not None), None)
+    if answer is not None:
+        try:
+            told = answer.json()
+            queues = [r.json().get("queue") for r in answers if r is not None]
+        except ValueError:
+            told, queues = None, []
+        if told is not None:
+            queues = [q for q in queues if q]
+            if len(queues) > 1:
+                told["queue"] = {
+                    "waiting": sum(q["waiting"] for q in queues),
+                    "running": ", ".join(q["running"] for q in queues if q["running"]) or None,
+                    "done": sum(q["done"] for q in queues),
+                    "longest_wait_s": max(q["longest_wait_s"] for q in queues),
+                }
+            return JSONResponse({**told, **more}, answer.status_code)
+    failed = pool.first.failed
+    return JSONResponse({"status": "failed" if failed else "restarting", **more}, 503 if failed else 200)
+
+
+def make_app(command: Optional[Sequence[str]] = None, pause: float = 10.0, most: Optional[int] = None, **how) -> Starlette:
+    """``most``: how many workers at the same time, ``settings.workers`` when left out. ``how``: see ``Pool``."""
+
     @asynccontextmanager
     async def lifespan(app: Starlette):
-        worker = app.state.worker = Worker(command, pause)
-        keeper = asyncio.create_task(worker.keep())
+        pool = app.state.pool = Pool(command, pause, settings.workers if most is None else most, **how)
+        keeper = pool.start(pool.first)
+        watcher = asyncio.create_task(pool.watch())
 
-        def ended(task: asyncio.Task) -> None:  # no worker any more: end, and the next caller starts a clean server
-            if not worker._stopping:
+        def ended(task: asyncio.Task) -> None:  # no first worker any more: end, and the next caller starts a clean server
+            if not pool.first._stopping:
                 os.kill(os.getpid(), signal.SIGTERM)
 
+        def watch_ended(task: asyncio.Task) -> None:
+            if not task.cancelled() and task.exception():
+                logger.error("No helper will be started or stopped any more", exc_info=task.exception())
+
+        watcher.add_done_callback(watch_ended)
         try:
-            await worker.ready()
+            await pool.first.ready()
             keeper.add_done_callback(ended)
             yield
         except Down as e:
             raise RuntimeError(str(e)) from None
         finally:
-            await worker.stop()
-            keeper.cancel()
+            watcher.cancel()
+            await pool.stop()
 
     every = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
     return Starlette(
