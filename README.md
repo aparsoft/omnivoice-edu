@@ -14,6 +14,7 @@ OmniVoice produces excellent speech, but a raw model call is not yet a service. 
 - **No clipped first words.** OmniVoice's default silence trimming can cut the soft onset of the first word. The server disables it and trims only true dead air (see [Implementation notes](#implementation-notes)).
 - **Fast repeat requests.** Each reference voice is encoded, and transcribed by Whisper if needed, once. After that it's reused from memory and from disk, including across restarts.
 - **It listens too.** With the `listening` extra the same server gives word times, text (Whisper) and phoneme scores (wav2vec2) for any recording, so programs on one machine share one copy of each model instead of loading their own.
+- **It judges its own takes.** `POST /tts/best` records a line several times, finds the mechanical "tsch", clicks and holes that Whisper does not hear, checks the words and the sounds, and answers with the best take. `POST /takes/check` judges takes you already have. See [README_VOICE_QA.md](README_VOICE_QA.md).
 - **Service basics.** All GPU work waits in one first-come-first-served queue and runs in a worker thread, so `/health` stays responsive. The server also offers optional Bearer-token auth, a sandboxed voices directory, and version reporting.
 
 Measured on an RTX PRO 4500 (Blackwell) with `num_step=32`: 43 seconds of cloned speech is generated in about 3 seconds.
@@ -39,7 +40,7 @@ pip install torch==2.8.0+cu128 torchaudio==2.8.0+cu128 \
 # 2. OmniVoice Edu and its dependencies (plus the test client extras)
 pip install -e ".[test]"
 
-# 3. Optional: the /listen endpoints (needs ffmpeg on the PATH)
+# 3. Optional: the /listen, /takes and /tts/best endpoints (they need ffmpeg and espeak-ng on the PATH)
 pip install -e ".[listening]"
 ```
 
@@ -110,7 +111,7 @@ Reports readiness and the runtime versions. It never requires an API key.
   "queue": { "waiting": 0, "running": null, "done": 369, "longest_wait_s": 18.1 },
   "listening": { "available": true, "whisper": "large-v3-turbo", "whisper_loaded": "large-v3-turbo", "phonemes_loaded": true, "gpu_gb": 5.6 },
   "versions": {
-    "omnivoice_edu": "0.2.0",
+    "omnivoice_edu": "0.3.0",
     "omnivoice": "0.2.1",
     "torch": "2.8.0+cu128",
     "cuda": "12.8",
@@ -157,6 +158,40 @@ curl -s http://localhost:8444/tts -F text="Hello from a cloned voice." \
   -F ref_audio=@my_voice.wav -o out.wav
 ```
 
+### `POST /tts/best`
+
+Records one line several times, judges every take and answers with the best one. For narration that nobody will listen to before it is used.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `text` | string | required | One sentence, as the listener should hear it (up to 500 characters) |
+| `ref_audio_path` | string | required | The voice: a file name inside `OMNIVOICE_VOICES_DIR` |
+| `ref_text`, `num_step`, `speed`, `volume` | | `num_step` 32 | As in `/tts/json` |
+| `takes` | int | `3` | Takes recorded before the first choice (1–16) |
+| `max_takes` | int | `7` | Takes recorded while none is clean (1–16) |
+| `lexicon` | object | `{}` | Extra `say_as`, `hear_as`, `must_hear`, `same_sound` words for this line |
+| `keep_all` | bool | `false` | Also return `all_audio_base64`, every take in the order it was made |
+
+Returns the verdict below, with the best take in `audio_base64`. **When `ok` is false even the best take has a fault.**
+
+### `POST /takes/check`
+
+The same verdict on takes you already have: multipart, one or more `audio` files of the same line, with `text`, `ref_audio_path` (the voice they were made with), and optionally `ref_text` and `lexicon` (JSON).
+
+```json
+{
+  "best": 1, "ok": true, "clean": true, "order": [1, 0], "checker": "0.3.0",
+  "takes": [
+    { "ok": false, "clean": false,
+      "problems": [{ "check": "glitch", "what": "a glitch at 1.16 s in \"five\"", "at": 1.16, "score": 16.0, "word": "five" }],
+      "doubts": [], "glitch": 15.99, "glitch_at": 1.16, "heard": "Each full group of five gets one new symbol.", "match": 1.0, "seconds": 3.5, "odd_words": [] },
+    { "ok": true, "clean": true, "problems": [], "doubts": [], "glitch": -4.1, "...": "..." }
+  ]
+}
+```
+
+`problems` are faults (`glitch`, `words`, `sounds`). `doubts` (`delivery`, `held`, `breaks`) are weaker signs, used to choose between takes. How it works, how well, and what it does not hear: [README_VOICE_QA.md](README_VOICE_QA.md).
+
 ### Listening
 
 Each takes the recording as a multipart upload named `audio` (any format ffmpeg reads).
@@ -168,7 +203,7 @@ Each takes the recording as a multipart upload named `audio` (any format ffmpeg 
 | `POST /listen/sounds` | | a NumPy `.npy` file of log-probabilities, 20 ms frames × phonemes; the number of 16 kHz samples is in a header |
 | `GET /listen/sounds/vocabulary` | | the phoneme of each column |
 
-The answers are exactly those of the models loaded in your own process (`stable_whisper`, the transformers pipeline, `Wav2Vec2ForCTC`); the decision of what counts as a bad take stays with the caller.
+The answers are exactly those of the models loaded in your own process (`stable_whisper`, the transformers pipeline, `Wav2Vec2ForCTC`); they carry no verdict: for that, use `/takes/check`.
 
 ### The Python client
 
@@ -178,6 +213,8 @@ The answers are exactly those of the models loaded in your own process (`stable_
 client.words("take.wav")            # {"text", "language", "segments"}
 client.text("take.wav", "en")       # {"text"}
 client.sounds("take.wav")           # (array, samples)
+client.best("Heat flows from hot to cold.", "narrator.wav", "line.wav", speed=0.8)   # record, judge, keep the best
+client.check(["t1.wav", "t2.wav"], "Heat flows from hot to cold.", "narrator.wav")   # judge takes you have
 ```
 
 It starts the server when it is down (in a capped `systemd` scope, on 127.0.0.1), waits in the queue for up to an hour, and asks again if the server is restarted. While your process lives it holds a lease; the last one out stops the server. It raises `Unavailable` when there is no server and `ListeningFailed` with the model's own message when a recording can't be read: never treat either as "the check passed". Settings: `EDU_OMNIVOICE_PORT` (8446), `EDU_VOICE_LEASES`, `OMNIVOICE_API_KEY`.
@@ -260,6 +297,14 @@ omnivoice_edu/
 │   ├── whisper.py        word times and text, one set of weights
 │   ├── sounds.py         phoneme scores
 │   └── routes.py         the /listen endpoints, unloading when idle
+├── qa/
+│   ├── glitch.py         finds the "tsch", clicks and holes inside a word (weights: glitch.npz)
+│   ├── words.py          Whisper's text against the line, English and Hindi
+│   ├── phonemes.py       the sounds heard against the sounds of the line
+│   ├── delivery.py       added syllables, rushed and cut-off words, letter names
+│   ├── lexicon.py        words that need help: respellings, sounds that must be heard
+│   ├── takes.py          one report per take, and the choice between takes
+│   └── routes.py         /takes/check and /tts/best
 ├── schemas.py       request / response models
 ├── config.py        settings from environment variables
 ├── errors.py        engine errors with their HTTP status codes
@@ -283,6 +328,7 @@ python -m tests.test_units          # voices sandbox, audio processing, duration
 python -m tests.test_turns          # the queue: order, waiting for the GPU, callers that left
 python -m tests.test_listening      # shared weights, options, uploads, unloading (tiny models, CPU)
 python -m tests.test_client         # starting, leases, retries
+python -m tests.test_takes          # judging takes and choosing between them (models faked)
 python -m tests.test_front          # a lost GPU process is replaced, no request is lost (--gpu: with a real CUDA error)
 ```
 
